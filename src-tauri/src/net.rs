@@ -1,7 +1,9 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 上游把 `/api/**` 拆成 4 个加密端点（`/api/{user,playback,public,dynamic}/request`），
+//! 旧的 `POST /api/edge/request` 明文信封已下线（503「接口已停用」）。全部业务请求
+//! 现在经 [`crate::edge_crypto`] 的 dx150-edge-v1（ECDH + HKDF + AES-GCM）加密传输，
+//! 本文件负责线路/代理/重试/日志，scope 由 [`crate::edge_routes`] 决定。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -452,6 +454,7 @@ fn edge_operation(path: &str) -> &'static str {
 }
 
 /// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
+#[allow(dead_code)]
 fn edge_redirect_target(
     current: &url::Url,
     status: u16,
@@ -490,16 +493,9 @@ pub async fn edge(
         ),
         None => (String::new(), ""),
     };
-    let envelope = json!({
-        "method": method,
-        "path": path,
-        "body": encoded,
-        "content_type": ctype,
-    });
-
-    let url = format!("{cur}/api/edge/request");
-    let referer = format!("{cur}/");
     let token = token.map(|s| s.to_string());
+    let method_s = method.to_string();
+    let path_s = path.to_string();
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -509,82 +505,81 @@ pub async fn edge(
         .unwrap()
         .to_string();
     let operation = edge_operation(path);
+    let scope = crate::edge_routes::scope_for(method, path);
     let mut attempt = 0;
-    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
     // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
     let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
-        let envelope = envelope.clone();
+        let encoded = encoded.clone();
         let token = token.clone();
-        let url = url.clone();
-        let referer = referer.clone();
+        let cur = cur.clone();
         let line_host = line_host.clone();
+        let method_s = method_s.clone();
+        let path_s = path_s.clone();
         async move {
             let started = Instant::now();
-            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
+            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method_s.as_str(), "line_host": line_host, "scope": scope}));
             let mut status_code = None;
             let mut headers_ms = None;
             let mut target_host = line_host.clone();
             let mut response_kind = "unknown";
             let mut gateway = "other";
             let result = async {
-                let mut next = network_policy::parse_target(&url)?;
-                for hop in 0..=5 {
-                    let (target, client) = client_for(next.as_str()).await?;
-                    target_host = target.host_str().unwrap_or("").to_string();
-                    let mut req = client
-                        .post(target.clone())
-                        .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
-                    if let Some(t) = token.as_deref() {
-                        if !t.is_empty() {
-                            req = req.header("Authorization", format!("Bearer {t}"));
-                        }
-                    }
-                    let resp = req.send().await.map_err(|e| err_text(&e))?;
-                    let status = resp.status();
-                    status_code = Some(status.as_u16());
-                    headers_ms = Some(started.elapsed().as_millis() as u64);
-                    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    response_kind = if ctype.contains("json") { "json" } else if ctype.contains("html") { "html" } else { "other" };
-                    gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
-                    // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
-                    if status.is_redirection() {
-                        if hop == 5 {
-                            return Err("重定向次数超过限制".into());
-                        }
-                        let location = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|h| h.to_str().ok())
-                            .ok_or("重定向缺少有效 Location")?;
-                        next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
-                        continue;
-                    }
-                    let text = resp.text().await.map_err(|e| err_text(&e))?;
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err("401".to_string());
-                    }
-                    if !status.is_success() {
-                        return Err(format!(
-                            "HTTP {status}: {}",
-                            text.chars().take(160).collect::<String>()
-                        ));
-                    }
-                    if text.trim().is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    return serde_json::from_str::<Value>(&text)
-                        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()));
+                let endpoint = format!("{cur}/api/{scope}/request");
+                let (target, client) = client_for(&endpoint).await?;
+                target_host = target.host_str().unwrap_or("").to_string();
+                let resp = crate::edge_crypto::call(
+                    &client,
+                    &cur,
+                    scope,
+                    &method_s,
+                    &path_s,
+                    &encoded,
+                    ctype,
+                    token.as_deref(),
+                )
+                .await?;
+                status_code = Some(resp.status);
+                headers_ms = Some(started.elapsed().as_millis() as u64);
+                let ctype_hdr = resp.header("content-type").unwrap_or("");
+                response_kind = if ctype_hdr.contains("json") {
+                    "json"
+                } else if ctype_hdr.contains("html") {
+                    "html"
+                } else {
+                    "other"
+                };
+                gateway = if resp.header("x-amz-cf-id").is_some() {
+                    "cloudfront"
+                } else if resp.header("cf-ray").is_some() {
+                    "cloudflare"
+                } else {
+                    "other"
+                };
+                if resp.status == 401 || resp.status == 403 {
+                    return Err("401".to_string());
                 }
-                Err("重定向次数超过限制".into())
-            }.await;
+                if !(200..300).contains(&resp.status) {
+                    let text = String::from_utf8_lossy(&resp.body).to_string();
+                    return Err(format!(
+                        "HTTP {}: {}",
+                        resp.status,
+                        text.chars().take(160).collect::<String>()
+                    ));
+                }
+                let text = String::from_utf8_lossy(&resp.body).to_string();
+                if text.trim().is_empty() {
+                    return Ok(Value::Null);
+                }
+                serde_json::from_str::<Value>(&text)
+                    .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()))
+            }
+            .await;
             crate::playback_log::record("api.end", json!({
-                "request": request, "attempt": attempt, "operation": operation, "method": method,
+                "request": request, "attempt": attempt, "operation": operation, "method": method_s.as_str(),
                 "line_host": line_host, "target_host": target_host, "status": status_code,
                 "headers_ms": headers_ms, "elapsed_ms": started.elapsed().as_millis() as u64,
                 "response_kind": response_kind, "gateway": gateway,
@@ -860,6 +855,59 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("禁止访问"));
+    }
+
+    /// 手动跑：`cargo test --lib -- --ignored net::tests::live_edge -- --nocapture`
+    /// 联网验证 dx150-edge-v1 加密通道是否打通。
+    #[tokio::test]
+    #[ignore = "联网测试：请求上游真实接口，手动用 --ignored 运行"]
+    async fn live_edge() {
+        let value = edge(
+            DEFAULT_BASE,
+            "GET",
+            "/api/videos?page=1&size=2",
+            None,
+            None,
+        )
+        .await
+        .expect("live edge request");
+        let text = serde_json::to_string(&value).unwrap_or_default();
+        println!("{}", text.chars().take(300).collect::<String>());
+        assert!(value.get("items").is_some() || value.is_object() || value.is_array());
+    }
+
+    /// 手动跑：`cargo test --lib -- --ignored net::tests::live_edge_scopes -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：请求上游真实接口，手动用 --ignored 运行"]
+    async fn live_edge_scopes() {
+        let detail = edge(DEFAULT_BASE, "GET", "/api/videos/117", None, None)
+            .await
+            .expect("detail/dynamic");
+        println!("detail keys: {:?}", detail.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
+        let play = edge(
+            DEFAULT_BASE,
+            "GET",
+            "/api/videos/117/play?ep=1&page_texts=0",
+            None,
+            None,
+        )
+        .await
+        .expect("play/playback");
+        println!("play: {}", serde_json::to_string(&play).unwrap_or_default().chars().take(200).collect::<String>());
+        let posts = edge(DEFAULT_BASE, "GET", "/api/posts?page=1&size=2", None, None)
+            .await
+            .expect("posts/public");
+        println!("posts keys: {:?}", posts.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
+        let primary = edge(
+            DEFAULT_BASE,
+            "POST",
+            "/api/videos/117/episodes/1/playback",
+            Some(json!({})),
+            None,
+        )
+        .await
+        .expect("episodes playback");
+        println!("episodes playback: {}", serde_json::to_string(&primary).unwrap_or_default().chars().take(400).collect::<String>());
     }
 
     /// 手动跑：`cargo test --lib -- --ignored net::tests::diag -- --nocapture`
