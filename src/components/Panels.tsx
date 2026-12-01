@@ -1,31 +1,190 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmt, cover as imageCover } from "../api";
 import { handleArticleClick, sanitizeHtml } from "../html";
-import type { Comment, CommentPage, Episode } from "../types";
+import type { Comment, CommentPage, DownloadItem, Episode } from "../types";
 import { useStore } from "../store";
+import { useDownloads } from "../downloads";
 import { Avatar, Empty } from "./ui";
-import { IClose, IHeart, ISendF } from "../icons";
+import { ICheck, IClose, IDownload, IHeart, ISendF } from "../icons";
 
 /* ================= 选集 ================= */
-export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false }: {
+/** 该集是否已被下载覆盖：只有排队中 / 下载中 / 已完成才算，
+    失败和取消的集必须能再次入队，否则「全部下载」永远补不上。 */
+export function isEpisodeCovered(item: DownloadItem | undefined): boolean {
+  return !!item && (item.status === "queued" || item.status === "running" || item.status === "done");
+}
+
+/** 单集下载态小标记：排队 / 下载中 / 已存 / 失败，未下载返回 null（不占位） */
+export function epDownloadBadge(item: DownloadItem | undefined) {
+  if (!item) return null;
+  if (item.status === "done") return { label: "已存", cls: "bg-mint text-canvas", title: "已下载完成" };
+  if (item.status === "failed") return { label: "失败", cls: "bg-danger text-on-danger", title: item.error || "下载失败" };
+  if (item.status === "queued") return { label: "排队", cls: "bg-on/25 text-on", title: "排队中" };
+  if (item.status === "running") {
+    const pct = item.total > 0
+      ? Math.floor((item.received / item.total) * 100)
+      : item.segments_total > 0
+        ? Math.floor((item.segments_done / item.segments_total) * 100)
+        : 0;
+    return { label: `${Math.min(99, Math.max(0, pct))}%`, cls: "bg-primary text-on-primary", title: "下载中" };
+  }
+  return null; // canceled：当作没下过，允许重新入队
+}
+
+/** 多选模式下的勾选圈：已选填主色 + 对勾；已下载/排队中的用实心「已」区分，避免误导 */
+function SelectDot({ selected, covered }: { selected: boolean; covered: boolean }) {
+  if (selected) {
+    return (
+      <span className="pointer-events-none absolute left-1 top-1 w-[13px] h-[13px] rounded-full bg-primary text-on-primary flex items-center justify-center">
+        <ICheck size={9} strokeWidth={3.4} />
+      </span>
+    );
+  }
+  if (covered) {
+    return (
+      <span title="已下载/已在队列，下载选中时会跳过"
+        className="pointer-events-none absolute left-1 top-1 w-[13px] h-[13px] rounded-full bg-on/20 text-on/70 text-[7.5px] font-bold leading-[13px] text-center">
+        已
+      </span>
+    );
+  }
+  return <span className="pointer-events-none absolute left-1 top-1 w-[13px] h-[13px] rounded-full border-[1.5px] border-on/35" />;
+}
+
+export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false, onDownloadAll }: {
   videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏与底注 */
   bare?: boolean;
+  /** 「全部下载」：由 Feed.tsx 注入批量入队逻辑（未注入则隐藏按钮） */
+  onDownloadAll?: () => void;
 }) {
   const [asc, setAsc] = useState(true);
+  /** 多选模式：点集数只切换勾选，不切集播放 */
+  const [selecting, setSelecting] = useState(false);
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  /** 批量入队进行中：主按钮置灰，避免连点重复提交 */
+  const [busy, setBusy] = useState(false);
+  const { byEp, start } = useDownloads();
+  const { toast } = useStore();
   const list = asc ? episodes : [...episodes].reverse();
+  // 整部剧是否已经全部有下载记录（用来把按钮文案切成「已下载」）
+  const allQueued = episodes.length > 0 && episodes.every((e) => isEpisodeCovered(byEp[`${videoId}-${e.ep_num}`]));
+  /* 全部下载：优先走 Feed 注入的实现（它能顺带做去重 / 提示）；
+     没注入时自己兜底，行为一致，保证集数全的剧不丢入口 */
+  const handleDownloadAll = onDownloadAll || (() => {
+    if (!episodes.length) return;
+    const todo = episodes.filter((e) => !isEpisodeCovered(byEp[`${videoId}-${e.ep_num}`])).map((e) => e.ep_num);
+    if (!todo.length) { toast("全部剧集已下载", "info"); return; }
+    const title = episodes[0]?.title || "";
+    todo.forEach((ep) => { void start(videoId, ep, title); });
+    toast(`已加入下载队列 ${todo.length} 集`, "ok");
+  });
+
+  /* ── 多选 ── */
+  /** 当前剧集里真正还能入队的集数（已覆盖的不算，用来决定「全选」勾哪些） */
+  const pendingEps = useMemo(
+    () => episodes.filter((e) => !isEpisodeCovered(byEp[`${videoId}-${e.ep_num}`])).map((e) => e.ep_num),
+    [episodes, byEp, videoId],
+  );
+  const pendingSet = useMemo(() => new Set(pendingEps), [pendingEps]);
+  const pickedN = picked.size;
+  /** 已选中且还能入队的数量 = 主按钮上的计数 */
+  const pickedPending = useMemo(
+    () => [...picked].filter((ep) => pendingSet.has(ep)).length,
+    [picked, pendingSet],
+  );
+
+  const exitSelect = () => { setSelecting(false); setPicked(new Set()); };
+  // 换剧（videoId 变化）时丢掉落板上的旧选择，避免把上一部的集数算进「已选」
+  useEffect(() => { setSelecting(false); setPicked(new Set()); }, [videoId]);
+  const toggleEp = (ep: number) => {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(ep)) next.delete(ep); else next.add(ep);
+      return next;
+    });
+  };
+  const selectAllPending = () => setPicked(new Set(pendingEps));
+
+  /** 下载选中：逐个入队，已覆盖的跳过，单集失败不打断整批 */
+  const downloadPicked = async () => {
+    if (!pickedN || busy) return;
+    const eps = episodes.filter((e) => picked.has(e.ep_num));
+    const todo = eps.filter((e) => !isEpisodeCovered(byEp[`${videoId}-${e.ep_num}`])).map((e) => e.ep_num);
+    if (!todo.length) {
+      toast("所选剧集已全部下载", "info");
+      exitSelect();
+      return;
+    }
+    setBusy(true);
+    let queued = 0;
+    try {
+      const title = episodes[0]?.title || "";
+      for (const ep of todo) {
+        if (await start(videoId, ep, title)) queued += 1;
+        // start 成功会刷新列表 → byEp 变化，但本条队列是按入队前的快照取的，重复入队由 start 返回 false 兜住
+      }
+    } finally {
+      setBusy(false);
+    }
+    toast(queued ? `已加入下载队列 ${queued} 集` : "加入下载队列失败", queued ? "ok" : "info");
+    exitSelect();
+  };
+
+  const downloadBtn = (
+    <button onClick={handleDownloadAll} className="shrink-0 flex items-center gap-1 text-[11px] text-primary pressable"
+      aria-label="全部下载" title="把本剧所有剧集加入下载队列">
+      <IDownload size={12} />{allQueued ? "全部已下载" : "全部下载"}
+    </button>
+  );
+  /** 「选择」入口：普通模式下出现在两种标题栏 */
+  const selectBtn = (
+    <button onClick={() => setSelecting(true)} className="shrink-0 text-[11px] text-primary pressable"
+      aria-label="多选下载" title="勾选多集一起下载">
+      选择
+    </button>
+  );
+  /** 多选模式的操作区：已选 N 集 + 全选/取消 + 下载选中 + 退出 */
+  const selectBar = (
+    <div className="flex items-center gap-2">
+      <span className="text-[11px] text-on tabular-nums">已选 {pickedN} 集</span>
+      <button onClick={selectAllPending} disabled={!pendingEps.length}
+        className="shrink-0 text-[11px] text-primary pressable disabled:opacity-40 disabled:pointer-events-none">全选</button>
+      <button onClick={() => setPicked(new Set())} disabled={!pickedN}
+        className="shrink-0 text-[11px] text-mut pressable disabled:opacity-40 disabled:pointer-events-none">取消</button>
+      <button onClick={exitSelect} className="shrink-0 text-[11px] text-mut pressable">退出选择</button>
+      <button onClick={() => { void downloadPicked(); }} disabled={!pickedN || busy}
+        className="shrink-0 flex items-center gap-1 h-7 px-2.5 rounded-(--r-ctl) bg-primary text-[11px] font-semibold text-on-primary pressable disabled:opacity-40 disabled:pointer-events-none">
+        <IDownload size={12} />{busy ? "加入中…" : `下载选中 (${pickedPending})`}
+      </button>
+    </div>
+  );
+
   return (
     <div className="flex flex-col h-full">
-      {bare ? (
+      {selecting ? (
+        <div className={`shrink-0 flex items-center gap-2 px-4 ${bare ? "pb-2" : "h-12"}`}>
+          {selectBar}
+          {!bare && (
+            <button onClick={onClose} aria-label="关闭" className="ml-auto w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
+              <IClose size={13} />
+            </button>
+          )}
+        </div>
+      ) : bare ? (
         <div className="shrink-0 flex items-center gap-2 px-4 pb-2">
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
           <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
+          {selectBtn}
+          {downloadBtn}
         </div>
       ) : (
         <div className="shrink-0 flex items-center gap-2 px-4 h-12">
           <span className="text-[13.5px] font-bold text-on">选集</span>
           <span className="text-[10.5px] text-mut">共 {episodes.length} 集</span>
           <button onClick={() => setAsc((v) => !v)} className="ml-auto text-[11px] text-primary pressable">{asc ? "倒序" : "正序"}</button>
+          {selectBtn}
+          {downloadBtn}
           <button onClick={onClose} aria-label="关闭" className="w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
             <IClose size={13} />
           </button>
@@ -33,16 +192,41 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
       )}
       <div className="flex-1 scroll-y px-4 pb-4">
         <div className="grid grid-cols-4 gap-2">
-          {list.map((e) => (
-            <button key={e.ep_num} onClick={() => onPick(e.ep_num)}
-              className={`h-10 rounded-(--r-sm) text-[12px] font-semibold pressable ${e.ep_num === current ? "bg-primary text-on-primary" : "bg-s3 text-on/80"}`}>
-              {e.ep_num}
-            </button>
-          ))}
+          {list.map((e) => {
+            const item = byEp[`${videoId}-${e.ep_num}`];
+            const b = epDownloadBadge(item);
+            const covered = isEpisodeCovered(item);
+            // 多选：点一下只切勾选；普通模式维持原行为（切集播放）
+            const onClick = selecting ? () => toggleEp(e.ep_num) : () => onPick(e.ep_num);
+            // 普通模式完全沿用原样式；多选模式：选中 → 主色描边，已覆盖 → 压暗 + 细边以示「勾了也会跳过」
+            const cls = !selecting
+              ? e.ep_num === current ? "bg-primary text-on-primary" : "bg-s3 text-on/80"
+              : picked.has(e.ep_num)
+                ? "bg-primary/25 text-primary ring-2 ring-primary"
+                : covered
+                  ? "bg-s3 text-on/45 ring-1 ring-on/15"
+                  : "bg-s3 text-on/80 ring-1 ring-on/10";
+            return (
+              <button key={e.ep_num} onClick={onClick} aria-pressed={selecting ? picked.has(e.ep_num) : undefined}
+                title={selecting && covered ? "已下载/已在队列，下载选中时会跳过" : undefined}
+                className={`relative h-10 rounded-(--r-sm) text-[12px] font-semibold pressable ${cls}`}>
+                {e.ep_num}
+                {selecting && <SelectDot selected={picked.has(e.ep_num)} covered={covered} />}
+                {b && (
+                  <span className={`absolute -top-1 -right-1 min-w-[15px] h-[15px] px-[3px] rounded-full text-[8.5px] font-bold leading-[15px] text-center tabular-nums ${b.cls}`}
+                    title={b.title}>
+                    {b.label}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
         {!episodes.length && <div className="text-center text-[11.5px] text-dim py-8">暂无剧集</div>}
       </div>
-      {!bare && <div className="shrink-0 px-4 py-2.5 text-[10.5px] text-dim bg-s2/60">剧集 ID {videoId} · 点选即切换播放</div>}
+      {!bare && <div className="shrink-0 px-4 py-2.5 text-[10.5px] text-dim bg-s2/60">
+        {selecting ? `剧集 ID ${videoId} · 点选勾选，已下载/排队中的集会被跳过` : `剧集 ID ${videoId} · 点选即切换播放`}
+      </div>}
     </div>
   );
 }

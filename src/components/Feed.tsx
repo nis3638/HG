@@ -7,10 +7,11 @@ import { Avatar, Img, Sheet } from "./ui";
 import VideoSurface, { type VideoHandle } from "./VideoSurface";
 import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
-import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
+import { ArticlePanel, CommentsPanel, EpisodesPanel, isEpisodeCovered } from "./Panels";
 import { setBackHandler } from "../back";
+import { useDownloads } from "../downloads";
 import {
-  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
+  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IDownload, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
 
@@ -763,6 +764,48 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     setPanel(null);
   };
 
+  /* ── 下载 ──────────────────────────────────────────────
+     状态来自全局 DownloadsProvider（按 `${videoId}-${ep}` 索引），
+     这里只做「当前集」的入口与「整部剧」的批量入队。游客也能下载，不做登录拦截。 */
+  const { byEp: dlByEp, start: dlStart, progressOf: dlProgress } = useDownloads();
+  const dlItem = dlByEp[`${curId}-${curEp}`];
+  /** 播放器按钮下的状态小字：下载 / 百分比 / 已存 / 重试 */
+  const dlLabel = (() => {
+    if (!dlItem) return "下载";
+    if (dlItem.status === "done") return "已存";
+    if (dlItem.status === "failed") return "重试";
+    if (dlItem.status === "queued" || dlItem.status === "running") return `${Math.round(dlProgress(dlItem.id) * 100)}%`;
+    return "下载"; // canceled：可重新下载
+  })();
+  const dlActive = !!dlItem && dlItem.status !== "canceled";
+
+  /** 单集下载：已存则提示不重复下，失败则重试，其余入队 */
+  const onDownload = () => {
+    if (!curId) return;
+    if (dlItem?.status === "done") { toast("本集已下载", "info"); return; }
+    const failed = dlItem?.status === "failed";
+    // 入队是异步的：成功才提示，失败交给 Provider 的 lastError 兜底，避免假成功
+    void dlStart(curId, curEp, meta.title || "未命名").then((ok) => {
+      if (!ok) return; // 失败原因由下载列表展示，不在这里报假成功
+      toast(failed ? `正在重试第 ${curEp} 集` : `已加入下载队列：第 ${curEp} 集`, "ok");
+    });
+  };
+
+  /** 本剧全部下载：只跳过排队中/下载中/已完成的集，失败与取消的集要重新拉 */
+  const onDownloadAll = () => {
+    if (!curId || !episodes.length) return;
+    const todo = episodes.filter((e) => !isEpisodeCovered(dlByEp[`${curId}-${e.ep_num}`]));
+    if (!todo.length) { toast("全部剧集已下载", "info"); return; }
+    void (async () => {
+      let queued = 0;
+      for (const e of todo) {
+        // 单集入队失败不打断整批，失败的集留待下载列表里重试
+        if (await dlStart(curId, e.ep_num, detail?.title || "未命名")) queued += 1;
+      }
+      toast(queued ? `已加入下载队列 ${queued} 集` : "加入下载队列失败", queued ? "ok" : "info");
+    })();
+  };
+
   const likeCount = useMemo(() => {
     const base = meta.like;
     return base + (isLiked(curId) ? 1 : 0);
@@ -1068,6 +1111,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <ICommentF size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">评论</span>
                   </button>
+                  {/* 下载当前集：有记录时图标点亮（同「已点赞」写法），下方小字显示进度/已存/重试 */}
+                  <button onClick={onDownload} className="flex flex-col items-center gap-1 pressable"
+                    aria-pressed={dlActive} aria-label="下载当前集">
+                    <IDownload size={25} className={dlActive ? "text-primary tsh" : "hg-ink hg-ov-shadow"} />
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow tabular-nums">{dlLabel}</span>
+                  </button>
                   <button onClick={enterFs} className="flex flex-col items-center gap-1 pressable" aria-label="全屏">
                     <IExpand size={26} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">全屏</span>
@@ -1114,6 +1163,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <button onClick={() => setPanel("episodes")} className="flex flex-col items-center gap-1 pressable">
                       <IList size={26} className="text-white tsh" />
                       <span className="text-[10.5px] text-white/90">选集</span>
+                    </button>
+
+                    {/* 下载当前集：有记录时图标点亮，小字显示进度 / 已存 / 重试 */}
+                    <button onClick={onDownload} className="flex flex-col items-center gap-1 pressable"
+                      aria-pressed={dlActive} title="下载当前集">
+                      <IDownload size={25} className={dlActive ? "text-primary tsh" : "text-white tsh"} />
+                      <span className="text-[10.5px] text-white/90 tabular-nums">{dlLabel}</span>
                     </button>
                   </>
                 )}
@@ -1220,7 +1276,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         <div className={`desktop-dock-panel ${panel ? "is-open" : ""}`}>
           <div className="desktop-dock-inner">
             {panel === "episodes" ? (
-              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} onDownloadAll={onDownloadAll} />
             ) : panel === "comments" ? (
               <CommentsPanel videoId={curId} ep={curEp} total={meta.comment} kind={kind} onClose={() => setPanel(null)} />
             ) : null}
@@ -1261,7 +1317,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
               <div className="flex-1 min-h-0">
                 {panel === "episodes" ? (
-                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} onDownloadAll={onDownloadAll} />
                 ) : (
                   <div className="h-full scroll-y px-4 pb-5">
                     {/* 封面 / 标题 / 评分 / 数据 */}

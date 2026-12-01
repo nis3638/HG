@@ -1,4 +1,5 @@
 mod api;
+mod download;
 mod edge_crypto;
 mod edge_routes;
 mod lines;
@@ -53,6 +54,8 @@ pub fn run() {
                 .open_js_links_on_click(false)
                 .build(),
         )
+        // 下载目录用的原生文件夹选择器（download_dir_pick）
+        .plugin(tauri_plugin_dialog::init())
         .manage(Api::new())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
@@ -60,6 +63,8 @@ pub fn run() {
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
                 playback_log::bind(&dir);
+                // 自定义下载目录（设置 → 下载）在启动时恢复
+                download::bind(&dir);
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
             }
@@ -154,6 +159,7 @@ pub fn run() {
             api::api_me,
             api::api_feed,
             api::api_category,
+            api::api_categories,
             api::api_rank,
             api::api_search,
             api::cache_clear,
@@ -169,6 +175,14 @@ pub fn run() {
             api::api_like,
             api::api_collect,
             api::api_follow,
+            download::download_start,
+            download::download_list,
+            download::download_cancel,
+            download::download_open_folder,
+            download::download_clear_done,
+            download::download_dir_get,
+            download::download_dir_set,
+            download::download_dir_pick,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

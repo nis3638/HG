@@ -25,6 +25,9 @@ export type VideoCard = {
 export type Pagination = { page: number; pages: number; size: number; total: number };
 export type Paged<T> = { items: T[]; pagination: Pagination };
 
+/** 视频分类（上游 /api/site/categories/video） */
+export type VideoCategory = { id: number; index?: number; name: string; route: string; sort: number };
+
 export type Episode = { ep_num: number; title: string; duration: number; status: number };
 
 export type Detail = {
@@ -134,4 +137,27 @@ export type User = {
     follow_user_ids: number[];
     like_video_episodes: { video_id: number; ep: number }[];
   };
+};
+
+/** 下载任务状态（后端 src-tauri/src/download.rs） */
+export type DownloadStatus = "queued" | "running" | "done" | "failed" | "canceled";
+
+/** 下载任务：列表项与 `download://progress` 事件 payload 同构，前端共用一套渲染。
+ *  字段来自 Rust 侧序列化，是 snake_case，不要改成小驼峰。 */
+export type DownloadItem = {
+  /** 稳定 id：`"{videoId}-{ep}"` */
+  id: string;
+  video_id: number;
+  ep: number;
+  title: string;
+  status: DownloadStatus;
+  /** 已下载字节 */
+  received: number;
+  /** 估算总字节（后端按分片累加；未知时为 0） */
+  total: number;
+  segments_done: number;
+  segments_total: number;
+  /** 完成后绝对路径 */
+  file: string | null;
+  error: string | null;
 };

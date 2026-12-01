@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  CommentPage, Detail, Paged, PlayInfo, Post, RankItem, User, VideoCard,
+  CommentPage, Detail, DownloadItem, Paged, PlayInfo, Post, RankItem, User, VideoCard, VideoCategory,
 } from "./types";
 
 /* ── 运行环境 ───────────────────────────────────────────── */
@@ -80,6 +80,7 @@ export const api = {
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
   category: (cate: string, page = 1, size = 20) =>
     call<Paged<VideoCard>>("api_category", { cate, page, size }),
+  categories: () => call<{ items: VideoCategory[] }>("api_categories"),
   rank: (kind: "hot" | "recommend" | "potential") =>
     call<{ type: string; items: RankItem[] }>("api_rank", { kind }),
   search: (q: string, page = 1, size = 20) =>
@@ -105,6 +106,14 @@ export const api = {
   like: (id: number, ep: number, on: boolean) => call<unknown>("api_like", { id, ep, on }),
   collect: (id: number, on: boolean) => call<unknown>("api_collect", { id, on }),
   follow: (uid: number, on: boolean) => call<unknown>("api_follow", { uid, on }),
+
+  /* 下载（进度走 `download://progress` 事件，见 src/downloads.tsx） */
+  downloadStart: (videoId: number, ep: number, title: string) =>
+    call<string>("download_start", { videoId, ep, title }),
+  downloadList: () => call<{ ffmpeg: boolean; items: DownloadItem[] }>("download_list"),
+  downloadCancel: (jobId: string) => call<void>("download_cancel", { jobId }),
+  downloadOpenFolder: (jobId: string) => call<void>("download_open_folder", { jobId }),
+  downloadClearDone: () => call<void>("download_clear_done"),
 
   /* 线路（数据源）：固定线路写死在 Rust 侧，镜像线路按需从地址发布页拉取 */
   lineState: () => call<LineState>("line_state"),

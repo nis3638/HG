@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { invoke } from "@tauri-apps/api/core";
 import { api, platform as envPlatform } from "./api";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
+import { DownloadsProvider } from "./downloads";
 import type { User } from "./types";
 
 export type Platform = "android" | "ios" | "windows" | "macos" | "linux";
@@ -306,5 +307,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setMuted, setMuteOnStartup, setVolume, addSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     toasts, toast, theater, setTheater, fs, setFs, clean, setClean]);
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  // 下载状态独立成一层 Provider（useStore 的 API 保持不变）；
+  // 包在这里而不是 main.tsx，是为了让 useStore() 之外的消费方在 App 里也能直接拿到。
+  return (
+    <Ctx.Provider value={value}>
+      <DownloadsProvider>{children}</DownloadsProvider>
+    </Ctx.Provider>
+  );
 }

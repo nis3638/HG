@@ -1,10 +1,109 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { api, APP_VERSION, hostOf, logLine, platform, type UpdateInfo } from "../api";
 import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
-import { IBack, IBoltF, IBroom, IChevR, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
+import { useDownloads } from "../downloads";
+import type { DownloadItem } from "../types";
+import { IBack, IBoltF, IBroom, IChevR, IDownload, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, IRestore, ISettings, ISun, ITrash, IVolMute } from "../icons";
+
+/** 下载状态 → 中文文案 */
+function downloadStatusText(it: DownloadItem, pct: number): string {
+  switch (it.status) {
+    case "queued": return "排队中";
+    case "running": return `下载中 ${pct}%`;
+    case "done": return "已完成";
+    case "failed": return "下载失败";
+    case "canceled": return "已取消";
+  }
+}
+
+/* ── 下载目录（后端 download_dir_get / set / pick） ──
+   命令都在 Rust 侧（api.ts 不允许改），所以这里直接 invoke。
+   注意：这几个命令本身不碰网络，失败也不该影响整页，全部安静处理。 */
+const downloadDirGet = () => invoke<string>("download_dir_get");
+const downloadDirSet = (path: string | null) => invoke<string>("download_dir_set", { path });
+const downloadDirPick = () => invoke<string | null>("download_dir_pick");
+
+/** 兜底 toast 文案：把后端返回的错误串压成一句人话 */
+function dirErrText(e: unknown, fallback: string): string {
+  const msg = typeof e === "string" ? e : e instanceof Error ? e.message : "";
+  logLine(`[settings] download_dir → ${msg || String(e)}`);
+  return msg ? (msg.length > 120 ? `${msg.slice(0, 120)}…` : msg) : fallback;
+}
+
+/** 文件夹图标（icons.tsx 里没有，且本任务不允许改它，就地画一个同风格线条图标） */
+function IFolder({ size = 16, className = "" }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor"
+      strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M3.2 7.5A2.5 2.5 0 0 1 5.7 5h3.4l2 2.4h7.2a2.5 2.5 0 0 1 2.5 2.5v7.6a2.5 2.5 0 0 1-2.5 2.5H5.7a2.5 2.5 0 0 1-2.5-2.5Z" />
+    </svg>
+  );
+}
+
+/** 路径去掉尾部斜杠、统一分隔符并小写，便于比较 */
+function normPath(s: string): string {
+  return s.trim().replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+}
+
+/** a 是否以 b 结尾（按路径段比较，避免 `/x/HGhub2` 被当成 `/x/HGhub`） */
+function endsWithDir(a: string, b: string): boolean {
+  const x = normPath(a);
+  const y = normPath(b);
+  return x === y || x.endsWith(`\\${y}`);
+}
+
+/** 路径过长时保留头尾、中间省略。
+ *  量「父容器」的可用宽度（自身的 clientWidth 会被内容撑开或为 0，不可靠），
+ *  用 canvas 按元素实际字体量文字宽度，二分出放得下的「头…尾」；
+ *  再叠 ResizeObserver 跟随宽度变化。量不出来就交给 CSS truncate 兜底。 */
+function EllipsisPath({ path, className = "" }: { path: string; className?: string }) {
+  const boxRef = useRef<HTMLSpanElement | null>(null);
+  const [shown, setShown] = useState(path);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    const host = el?.parentElement;
+    if (!el || !host) { setShown(path); return; }
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) { setShown(path); return; } // 量不出宽度：交给 CSS truncate 兜底
+
+    const fit = (limit: number) => {
+      if (limit <= 0) return path;
+      const cs = getComputedStyle(el);
+      ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const width = (s: string) => ctx.measureText(s).width;
+      if (width(path) <= limit) return path; // 放得下就不省略
+      // 尾部固定留目录名（至多 12 字），二分「头」能保留多少字符
+      const tail = path.slice(path.length > 18 ? -12 : -6);
+      let lo = 0;
+      let hi = path.length - 1;
+      let best = `…${tail}`;
+      while (lo <= hi) {
+        const keep = (lo + hi) >> 1;
+        const candidate = `${path.slice(0, keep)}…${tail}`;
+        if (width(candidate) <= limit) { best = candidate; lo = keep + 1; } else { hi = keep - 1; }
+      }
+      return best;
+    };
+
+    const update = () => setShown(fit(host.clientWidth));
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, [path]);
+
+  return (
+    <span ref={boxRef} title={path} className={`block truncate ${className}`}>
+      {shown}
+    </span>
+  );
+}
 
 /* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
    入口：Windows 侧栏「设置」、Android「我的」右上角齿轮 */
@@ -19,12 +118,79 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
+  const download = useDownloads();
 
   const readLine = () => {
     api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
   };
   useEffect(readLine, []);
   useEffect(() => { void initPlaybackLog(); }, []);
+
+  /* ── 下载目录 ── */
+  /** null = 还没读到（读失败也保持 null，行内显示「读取中…/不可用」，不报错） */
+  const [dlDir, setDlDir] = useState<string | null>(null);
+  const [dirBusy, setDirBusy] = useState(false);
+  /** 默认目录（后端传 null 恢复默认后返回的路径）；与当前不同就说明已被自定义 */
+  const [dlDefault, setDlDefault] = useState<string | null>(null);
+  const dirAlive = useRef(true);
+
+  const readDlDir = async () => {
+    try {
+      const p = await downloadDirGet();
+      if (dirAlive.current && typeof p === "string" && p) setDlDir(p);
+    } catch (e) {
+      // 后端还没就绪 / 浏览器预览：安静处理，设置页其余部分照常可用
+      logLine(`[settings] download_dir_get → ${String(e)}`);
+    }
+  };
+  useEffect(() => {
+    dirAlive.current = true;
+    void readDlDir();
+    return () => { dirAlive.current = false; };
+  }, []);
+
+  /* 是否仍是默认目录：拿到过「恢复默认」返回的路径就精确对比；
+     否则按默认根的尾段判断（桌面端 <系统下载目录>/HGhub，Android 直接写 Downloads）。
+     判断不出来时当作未自定义 → 不显示「恢复默认」，避免给出无效按钮。 */
+  const dlDirName = "HGhub";
+  const isDefaultDir = (() => {
+    if (!dlDir) return true;
+    if (dlDefault) return normPath(dlDir) === normPath(dlDefault);
+    return endsWithDir(dlDir, dlDirName) || endsWithDir(dlDir, `Downloads/${dlDirName}`);
+  })();
+
+  /** 更改位置：先让用户选目录，取消（null）就什么都不做 */
+  const changeDlDir = async () => {
+    if (dirBusy) return;
+    setDirBusy(true);
+    try {
+      const picked = await downloadDirPick();
+      if (!picked) return; // 用户取消
+      const next = await downloadDirSet(picked);
+      setDlDir(next);
+      toast("下载位置已更改", "ok");
+    } catch (e) {
+      toast(dirErrText(e, "更改下载位置失败"), "info");
+    } finally {
+      if (dirAlive.current) setDirBusy(false);
+    }
+  };
+
+  /** 恢复默认：记住恢复后得到的路径，之后用它判断「当前是否为默认」 */
+  const restoreDlDir = async () => {
+    if (dirBusy) return;
+    setDirBusy(true);
+    try {
+      const next = await downloadDirSet(null);
+      setDlDir(next);
+      setDlDefault(next);
+      toast("已恢复默认下载位置", "ok");
+    } catch (e) {
+      toast(dirErrText(e, "恢复默认下载位置失败"), "info");
+    } finally {
+      if (dirAlive.current) setDirBusy(false);
+    }
+  };
 
   const checkUpdate = async () => {
     setChecking(true);
@@ -85,6 +251,137 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 <div className="text-[10.5px] text-mut">默认开启，每次启动均静音；关闭后记住上次静音状态。下次启动生效。</div>
               </div>
               <Toggle on={muteOnStartup} onChange={setMuteOnStartup} label="启动时静音" />
+            </div>
+          </Section>
+
+          {/* 下载：ffmpeg 状态 + 任务列表（进度来自 download://progress 事件） */}
+          <Section title="下载">
+            {download.lastError && (
+              <div role="alert" className="flex items-start gap-2 px-3.5 py-2.5" style={{ background: "rgba(255,99,99,.12)" }}>
+                <IInfo size={14} className="shrink-0 mt-0.5 text-danger" />
+                <div className="flex-1 min-w-0 text-[10.5px] leading-relaxed text-danger break-all">{download.lastError}</div>
+              </div>
+            )}
+
+            {/* ffmpeg 检测状态 */}
+            <div className="flex items-center gap-3 px-3.5 py-3">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IDownload size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">ffmpeg</div>
+                {download.ffmpeg === null ? (
+                  <div className="text-[10.5px] text-mut">检测中…</div>
+                ) : download.ffmpeg ? (
+                  <div className="text-[10.5px] text-mint">已就绪（将保存为 MP4）</div>
+                ) : (
+                  <>
+                    <div className="text-[10.5px] text-mut">未检测到 ffmpeg，将保存为 .ts 文件</div>
+                    <div className="text-[10px] text-dim leading-relaxed mt-0.5">
+                      安装 ffmpeg 后可自动转为 MP4；可用环境变量 HGHUB_FFMPEG 指定路径
+                    </div>
+                  </>
+                )}
+              </div>
+              <span className={`shrink-0 w-2 h-2 rounded-full ${download.ffmpeg === null ? "bg-dim" : download.ffmpeg ? "bg-mint" : "bg-amber"}`} />
+            </div>
+
+            {/* 下载位置：当前目录 + 更改 / 恢复默认（只影响之后新开始的任务） */}
+            <div className="px-3.5 py-3">
+              <div className="flex items-center gap-3">
+                <span className="w-8 h-8 shrink-0 rounded-full bg-s3 flex items-center justify-center text-primary"><IFolder size={16} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12.5px] text-on">下载位置</span>
+                    {isDefaultDir && dlDir && <span className="text-[9.5px] text-dim">默认</span>}
+                  </div>
+                  {dlDir ? (
+                    <EllipsisPath path={dlDir} className="text-[10.5px] text-mut" />
+                  ) : (
+                    <div className="text-[10.5px] text-mut">读取中…</div>
+                  )}
+                </div>
+              </div>
+              {/* 按钮单独占一行：路径再长也不会把按钮挤成换行错位 */}
+              <div className="flex items-center gap-2 mt-2">
+                <button onClick={() => { void changeDlDir(); }} disabled={dirBusy}
+                  className="h-7 px-3 rounded-(--r-ctl) bg-s4 text-[11px] text-on pressable disabled:opacity-50">
+                  {dirBusy ? "处理中…" : "更改位置"}
+                </button>
+                {!isDefaultDir && (
+                  <button onClick={() => { void restoreDlDir(); }} disabled={dirBusy}
+                    className="h-7 px-3 rounded-(--r-ctl) bg-s3 text-[11px] text-mut pressable disabled:opacity-50">
+                    恢复默认
+                  </button>
+                )}
+                <span className="ml-auto text-[10px] text-dim text-right leading-snug">更改后仅对新开始的下载任务生效</span>
+              </div>
+            </div>
+
+            {/* 任务列表：有任务时标题行右侧给「清除已完成记录」 */}
+            <div className="px-3.5 py-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-[12.5px] text-on">下载任务</span>
+                {download.items.length > 0 && (
+                  <span className="text-[10.5px] text-mut">{download.items.length} 项{download.activeCount ? ` · ${download.activeCount} 进行中` : ""}</span>
+                )}
+                <button
+                  onClick={() => { void download.clearDone(); toast("已清除完成记录", "ok"); }}
+                  disabled={!download.items.some((it) => it.status === "done")}
+                  className="ml-auto flex items-center gap-1 text-[11px] text-primary pressable disabled:opacity-40 disabled:pointer-events-none">
+                  <ITrash size={12} />清除已完成记录
+                </button>
+              </div>
+
+              {download.items.length === 0 ? (
+                <div className="text-center text-[11px] text-dim py-6">还没有下载任务 · 播放页右侧「下载」可添加</div>
+              ) : (
+                <div className="mt-1.5 divide-y divide-s3">
+                  {download.items.map((it) => {
+                    const pct = Math.round(download.progressOf(it.id) * 100);
+                    const active = it.status === "running" || it.status === "queued";
+                    return (
+                      <div key={it.id} className="py-2.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[12px] font-semibold text-on tabular-nums">第{it.ep}集</span>
+                          <span className="text-[11.5px] text-on/70 truncate flex-1 min-w-0">· {it.title || "未命名"}</span>
+                          {active && (
+                            <button onClick={() => { void download.cancel(it.id); }} className="shrink-0 text-[11px] text-primary pressable">取消</button>
+                          )}
+                          {it.status === "done" && (
+                            <button onClick={() => { void download.openFolder(it.id); }} className="shrink-0 text-[11px] text-primary pressable">打开所在文件夹</button>
+                          )}
+                          {it.status === "failed" && (
+                            <button onClick={() => {
+                              void download.start(it.video_id, it.ep, it.title || "未命名");
+                              toast(`正在重试第 ${it.ep} 集`, "ok");
+                            }} className="shrink-0 text-[11px] text-primary pressable">重试</button>
+                          )}
+                        </div>
+
+                        {/* 进度条：完成的填满并转绿，失败转红，排队/进行中用主色 */}
+                        <div className="mt-1.5 h-1.5 rounded-full bg-s3 overflow-hidden">
+                          <div className={`h-full rounded-full transition-all ${it.status === "done" ? "bg-mint" : it.status === "failed" ? "bg-danger" : "bg-primary"}`}
+                            style={{ width: `${it.status === "done" ? 100 : Math.max(0, Math.min(100, pct))}%` }} />
+                        </div>
+
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className="text-[10px] text-mut">
+                            {downloadStatusText(it, pct)}
+                            {it.status === "done" && it.file ? " · 已保存" : ""}
+                          </span>
+                          <span className="text-[10px] text-dim tabular-nums">{it.status === "done" ? pct : `${pct}%`}</span>
+                        </div>
+
+                        {it.error && (
+                          <div className="text-[10px] text-danger leading-relaxed mt-0.5 break-all">{it.error}</div>
+                        )}
+                        {it.status === "done" && it.file && (
+                          <div className="text-[10px] text-dim leading-relaxed mt-0.5 break-all">{it.file}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </Section>
 
