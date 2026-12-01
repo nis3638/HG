@@ -910,6 +910,52 @@ mod tests {
         println!("episodes playback: {}", serde_json::to_string(&primary).unwrap_or_default().chars().take(400).collect::<String>());
     }
 
+    /// 手动跑：`cargo test --lib -- --ignored net::tests::live_categories -- --nocapture`
+    /// 验证分类清单可拉取，并逐个探测哪些分类已被上游下架（应被前端隐藏）。
+    #[tokio::test]
+    #[ignore = "联网测试：请求上游真实接口，手动用 --ignored 运行"]
+    async fn live_categories() {
+        let list = edge(
+            DEFAULT_BASE,
+            "GET",
+            "/api/site/categories/video",
+            None,
+            None,
+        )
+        .await
+        .expect("categories");
+        let items = list
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(!items.is_empty(), "分类清单不应为空");
+        for item in items {
+            let route = item.get("route").and_then(|v| v.as_str()).unwrap_or_default();
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            assert!(!route.is_empty() && !name.is_empty(), "分类缺少 route/name");
+            let probed = edge(
+                DEFAULT_BASE,
+                "GET",
+                &format!("/api/videos/category/{route}?page=1&size=1"),
+                None,
+                None,
+            )
+            .await;
+            match &probed {
+                Ok(v) => {
+                    let n = v
+                        .get("items")
+                        .and_then(|i| i.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    println!("{route} ({name}) → 可用，首屏 {n} 条");
+                }
+                Err(e) => println!("{route} ({name}) → 隐藏（{e}）"),
+            }
+        }
+    }
+
     /// 手动跑：`cargo test --lib -- --ignored net::tests::diag -- --nocapture`
     /// 关掉 TUN、只留系统代理时跑一遍，能直接看出客户端有没有走代理。
     #[tokio::test]

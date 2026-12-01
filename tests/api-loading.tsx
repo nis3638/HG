@@ -7,16 +7,27 @@ import "../src/index.css";
 
 type Request = { cmd: string; args: Record<string, unknown>; resolve: (value: unknown) => void; reject: (error: string) => void };
 const pending: Request[] = [];
+/** 分类清单替身：与上游 /api/site/categories/video 同形，sort 越大越靠前。 */
+const categories = [
+  { id: 27, index: 1, name: "AI魔改", route: "ai-mogai", sort: 910 },
+  { id: 26, index: 1, name: "AI换脸", route: "ai-huanlian", sort: 920 },
+  { id: 25, index: 1, name: "漫剧", route: "ai-manju", sort: 930 },
+  { id: 24, index: 1, name: "短剧", route: "ai-duanju", sort: 940 },
+];
 const fixture = {
   history: [] as { cmd: string; args: Record<string, unknown> }[],
   debug: [] as string[],
   ready: false,
   setActive: (_active: boolean) => {},
-  complete(cmd: string, key: string, result: "404" | "503" | "empty" | "item") {
+  complete(cmd: string, key: string, result: "404" | "410" | "503" | "empty" | "item") {
     const index = pending.findIndex(r => r.cmd === cmd && (!key || r.args.cate === key));
     if (index < 0) throw new Error(`No pending request: ${cmd}/${key}`);
     const request = pending.splice(index, 1)[0];
-    if (result === "404" || result === "503") {
+    if (cmd === "api_categories") {
+      request.resolve({ items: categories });
+      return;
+    }
+    if (result === "404" || result === "410" || result === "503") {
       request.reject(`HTTP ${result} Gateway: <html><h1>nginx error</h1></html>`);
       return;
     }
@@ -37,7 +48,7 @@ Object.assign(window, {
   __TAURI_INTERNALS__: { invoke(cmd: string, args: Record<string, unknown> = {}) {
     if (cmd === "app_boot") return Promise.resolve({ user: null, logged_in: false, base: "https://fixture.invalid" });
     if (cmd === "debug_log") { fixture.debug.push(String(args.msg)); return Promise.resolve(); }
-    if (!["api_feed", "api_category", "api_posts"].includes(cmd)) return Promise.reject(`Unexpected IPC: ${cmd}`);
+    if (!["api_feed", "api_categories", "api_category", "api_posts"].includes(cmd)) return Promise.reject(`Unexpected IPC: ${cmd}`);
     fixture.history.push({ cmd, args });
     return new Promise((resolve, reject) => pending.push({ cmd, args, resolve, reject }));
   } },

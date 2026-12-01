@@ -1,21 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, fmt } from "../api";
-import type { Post, VideoCard } from "../types";
+import type { Post, VideoCard, VideoCategory } from "../types";
 import { useStore } from "../store";
 import { Masonry, RowCard } from "../components/cards";
 import { Empty, Img } from "../components/ui";
 import { IBack, IChevR, IGrid, ITrophy } from "../icons";
 
-export const CHANNELS = [
-  { cate: "ai-duanju", name: "AI成人短剧", desc: "高能反转 · 一口气看完" },
-  { cate: "ai-manju", name: "AI成人漫剧", desc: "国创漫剧 · 每周更新" },
-  { cate: "ai-huanlian", name: "AI换脸", desc: "换脸演绎 · 全新剧情" },
-  { cate: "ai-mogai", name: "AI魔改", desc: "魔改名场面 · 脑洞大开" },
-] as const;
+/** 错误文案是否表示「频道已下架/内容已下线」 */
+const isGoneError = (msg: string) =>
+  msg.includes("410") || msg.includes("404") || msg.includes("内容已下线");
 
 /* ================= 分类总览 ================= */
 export default function Category({ wide, active }: { wide: boolean; active: boolean }) {
   const { push } = useStore();
+  /** null = 分类清单还没拿到 */
+  const [cats, setCats] = useState<VideoCategory[] | null>(null);
+  /** 分类清单整体加载失败 */
+  const [listErr, setListErr] = useState<string | null>(null);
+  /** 判定为空频道 / 已下架、不渲染的 route */
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [rows, setRows] = useState<Record<string, VideoCard[]>>({});
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState<Record<string, boolean>>({});
@@ -29,41 +32,92 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     return () => { mounted.current = false; };
   }, []);
 
-  const loadPreview = useCallback(async (key: string) => {
-    if (pending.current.has(key)) return;
-    pending.current.add(key);
-    setLoading(m => ({ ...m, [key]: true }));
-    setErrors(m => ({ ...m, [key]: "" }));
+  const hide = useCallback((route: string) => {
+    setHidden(m => (m.has(route) ? m : new Set(m).add(route)));
+  }, []);
+
+  /** 探测单个分类：有内容→入库；空或已下架→隐藏；其它错误→保留渲染并可重试。 */
+  const probeOne = useCallback(async (route: string) => {
+    if (pending.current.has(route)) return;
+    pending.current.add(route);
+    setLoading(m => ({ ...m, [route]: true }));
+    setErrors(m => ({ ...m, [route]: "" }));
     try {
-      if (key === "posts") {
-        const result = await api.posts(1, 8);
-        if (mounted.current) setPosts(result?.items || []);
-      } else {
-        const result = await api.category(key, 1, 8);
-        if (mounted.current) setRows(m => ({ ...m, [key]: result?.items || [] }));
-      }
+      const result = await api.category(route, 1, 8);
+      if (!mounted.current) return;
+      const items = result?.items || [];
+      // 上游对已下架分类同样返回空列表，两种情况都不该占位展示
+      if (items.length) setRows(m => ({ ...m, [route]: items }));
+      else hide(route);
     } catch (error) {
-      if (mounted.current) setErrors(m => ({ ...m, [key]: (error as Error).message || "加载失败" }));
+      const msg = (error as Error).message || "加载失败";
+      if (!mounted.current) return;
+      if (isGoneError(msg)) hide(route);
+      else setErrors(m => ({ ...m, [route]: msg }));
     } finally {
-      pending.current.delete(key);
-      if (mounted.current) setLoading(m => ({ ...m, [key]: false }));
+      pending.current.delete(route);
+      if (mounted.current) setLoading(m => ({ ...m, [route]: false }));
+    }
+  }, [hide]);
+
+  /** 吃瓜预览沿用原加载逻辑（不是频道）。 */
+  const loadPosts = useCallback(async () => {
+    if (pending.current.has("posts")) return;
+    pending.current.add("posts");
+    setLoading(m => ({ ...m, posts: true }));
+    setErrors(m => ({ ...m, posts: "" }));
+    try {
+      const result = await api.posts(1, 8);
+      if (mounted.current) setPosts(result?.items || []);
+    } catch (error) {
+      const msg = (error as Error).message || "加载失败";
+      if (mounted.current) setErrors(m => ({ ...m, posts: msg }));
+    } finally {
+      pending.current.delete("posts");
+      if (mounted.current) setLoading(m => ({ ...m, posts: false }));
     }
   }, []);
+
+  /** 拉分类清单，然后逐个并发探测（各分类独立渲染，互不阻塞）。 */
+  const loadChannels = useCallback(async () => {
+    setListErr(null);
+    let list: VideoCategory[] = [];
+    try {
+      const res = await api.categories();
+      const items = Array.isArray(res?.items) ? res.items : [];
+      list = items
+        .filter((c): c is VideoCategory => !!c && typeof c.route === "string" && !!c.route && !!c.name)
+        // sort 越大越靠前；sort 相同保持接口原顺序（稳定排序）
+        .sort((a, b) => (Number(b.sort) || 0) - (Number(a.sort) || 0));
+      if (!mounted.current) return;
+      setCats(list);
+    } catch (error) {
+      if (mounted.current) {
+        setCats([]);
+        setListErr((error as Error).message || "分类加载失败");
+      }
+      return;
+    }
+    // 不 await：每个分类各自落结果，慢频道不拖累其它频道
+    list.forEach(c => { void probeOne(c.route); });
+  }, [probeOne]);
 
   useEffect(() => {
     // 首次打开分类才加载，避免启动时后台频道请求/封面与首页视频竞争网络。
     if (!active || started.current) return;
     started.current = true;
-    CHANNELS.forEach(c => { void loadPreview(c.cate); });
-    void loadPreview("posts");
-  }, [active, loadPreview]);
+    void loadChannels();
+    void loadPosts();
+  }, [active, loadChannels, loadPosts]);
+
+  const visible = (cats || []).filter(c => !hidden.has(c.route));
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 px-4 pb-1" style={{ paddingTop: "calc(var(--sat, 0px) + 14px)" }}>
         <div className="flex items-end gap-2.5">
           <span className="text-[24px] font-bold text-on leading-none">分类</span>
-          <span className="text-[11px] text-mut pb-0.5">{CHANNELS.length + 1} 个频道 · 每周持续上新</span>
+          <span className="text-[11px] text-mut pb-0.5">{visible.length + 1} 个频道 · 每周持续上新</span>
         </div>
       </div>
 
@@ -79,18 +133,30 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
           <IChevR size={16} className="text-mut" />
         </button>
 
-        {CHANNELS.map((c, ci) => {
-          const list = rows[c.cate] || [];
+        {/* 分类清单整体失败：一行可点重试，不整页崩 */}
+        {listErr && (
+          <button onClick={() => void loadChannels()}
+            className="mx-4 mb-4 w-[calc(100%-2rem)] rounded-(--r-sm) bg-s2 p-3 text-left text-[11.5px] text-mut pressable">
+            分类加载失败，点此重试
+          </button>
+        )}
+
+        {/* 清单未到手时的轻占位，避免闪空 */}
+        {!cats && !listErr && <div className="px-4 pb-4 text-[11.5px] text-dim">加载中…</div>}
+
+        {visible.map((c, ci) => {
+          const list = rows[c.route] || [];
+          const isLoading = loading[c.route] !== false;
           return (
-            <section key={c.cate} aria-label={c.name} className="mb-5 a-rise" style={{ animationDelay: `${Math.min(ci * 50, 300)}ms` }}>
-              <button onClick={() => push({ kind: "channel", cate: c.cate, name: c.name })}
+            <section key={c.route} aria-label={c.name} className="mb-5 a-rise" style={{ animationDelay: `${Math.min(ci * 50, 300)}ms` }}>
+              <button onClick={() => push({ kind: "channel", cate: c.route, name: c.name })}
                 className="w-full flex items-center gap-2.5 px-4 mb-2.5 text-left pressable group">
                 <span className="w-[36px] h-[36px] rounded-(--r-sm) tonal flex items-center justify-center shrink-0 text-primary">
                   <IGrid size={19} strokeWidth={1.9} />
                 </span>
                 <span className="flex-1 min-w-0">
                   <span className="block text-[15.5px] font-semibold text-on leading-tight">{c.name}</span>
-                  <span className="block text-[10.5px] text-mut mt-0.5 truncate">{c.desc}</span>
+                  <span className="block text-[10.5px] text-mut mt-0.5 truncate">{isLoading ? "加载中…" : `共 ${list.length} 部`}</span>
                 </span>
                 <span className="flex items-center gap-0.5 text-[11.5px] text-mut group-hover:text-primary transition-colors">
                   全部<IChevR size={14} />
@@ -100,7 +166,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
                 {list.map((v) => (
                   <RowCard key={v.id} v={v} onOpen={() => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: c.name })} />
                 ))}
-                {!list.length && <PreviewStatus name={c.name} loading={loading[c.cate] !== false} error={errors[c.cate]} onRetry={() => void loadPreview(c.cate)} />}
+                {!list.length && <PreviewStatus name={c.name} loading={isLoading} error={errors[c.route]} onRetry={() => void probeOne(c.route)} />}
               </div>
             </section>
           );
@@ -133,7 +199,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
                 <div className="mt-1.5 text-[11.5px] font-medium text-on clamp-1 leading-tight">{post.title}</div>
               </button>
             ))}
-            {!posts.length && <PreviewStatus name="黄果吃瓜" loading={loading.posts !== false} error={errors.posts} onRetry={() => void loadPreview("posts")} />}
+            {!posts.length && <PreviewStatus name="黄果吃瓜" loading={loading.posts !== false} error={errors.posts} onRetry={() => void loadPosts()} />}
           </div>
         </section>
 
@@ -160,6 +226,8 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  /** 首屏即判定为已下架（不再给重试按钮） */
+  const [gone, setGone] = useState(false);
   const busy = useRef(false);
   const sentinel = useRef<HTMLDivElement>(null);
 
@@ -178,7 +246,10 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
       setPages(res?.pagination?.pages || next);
       setErr(null);
     } catch (e) {
-      setErr((e as Error).message || "加载失败");
+      const msg = (e as Error).message || "加载失败";
+      // 首屏就 410 / 内容已下线 → 展示「该频道已下架」，无重试
+      if (page === 0 && isGoneError(msg)) setGone(true);
+      else setErr(msg);
     } finally {
       busy.current = false;
       setLoading(false);
@@ -200,6 +271,26 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     if (sort === "高分") return (b.score || 0) - (a.score || 0);
     return b.id - a.id;
   });
+
+  if (gone) {
+    return (
+      <div className="absolute inset-0 bg-bg flex flex-col">
+        <div className="shrink-0 bg-s1" style={{ paddingTop: "var(--sat, 0px)" }}>
+          <div className="px-3 pt-2 pb-3 flex items-center gap-2.5">
+            <button onClick={onBack} className="w-10 h-10 rounded-full flex items-center justify-center text-on hover:bg-s3 pressable"><IBack size={20} /></button>
+            <span className="w-[40px] h-[40px] rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center"><IGrid size={21} strokeWidth={1.9} /></span>
+            <div className="flex-1 min-w-0">
+              <div className="text-[17px] font-bold text-on leading-tight">{name}</div>
+              <div className="text-[10.5px] text-mut">该频道已下架</div>
+            </div>
+          </div>
+        </div>
+        <div className="flex-1 scroll-y px-4 pt-3 pb-8">
+          <Empty icon={<IGrid size={26} />} title="该频道已下架" sub="换个频道看看吧" />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">

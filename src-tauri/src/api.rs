@@ -429,6 +429,12 @@ pub async fn api_category(
         .await
 }
 
+/// 视频分类清单：上游会随运营调整增删/改名，前端据此动态渲染频道，不再依赖写死的列表。
+#[tauri::command]
+pub async fn api_categories(state: State<'_, Api>) -> Result<Value, String> {
+    state.get("/api/site/categories/video").await
+}
+
 #[tauri::command]
 pub async fn api_rank(state: State<'_, Api>, kind: String) -> Result<Value, String> {
     let kind = match kind.as_str() {
@@ -700,5 +706,26 @@ mod tests {
         assert!(!is_newer("v1.0.1", "1.0.1"));
         assert!(!is_newer("v0.9.9", "1.0.1"));
         assert!(!is_newer("", "1.0.1"));
+    }
+
+    /// 视频分类清单的响应结构：纯离线解析，不触网。
+    #[test]
+    fn category_list_shape_is_parsed() {
+        let raw = r#"{
+            "items": [
+                {"id": 27, "index": 1, "name": "AI魔改", "route": "ai-mogai", "sort": 910},
+                {"id": 26, "index": 1, "name": "AI换脸", "route": "ai-huanlian", "sort": 920},
+                {"id": 25, "index": 1, "name": "漫剧", "route": "ai-manju", "sort": 930},
+                {"id": 24, "index": 1, "name": "短剧", "route": "ai-duanju", "sort": 940}
+            ]
+        }"#;
+        let data: Value = serde_json::from_str(raw).unwrap();
+        let items = data["items"].as_array().expect("items 应为数组");
+        assert!(!items.is_empty(), "items 不应为空");
+        let first = &items[0];
+        let route = first["route"].as_str().expect("route 应为字符串");
+        let name = first["name"].as_str().expect("name 应为字符串");
+        assert!(!route.is_empty(), "route 不应为空");
+        assert!(!name.is_empty(), "name 不应为空");
     }
 }

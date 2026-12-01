@@ -47,27 +47,33 @@ try {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal((await calls()).length, 0, "Hidden categories must not prefetch");
   await page.evaluate(() => window.apiLoadingFixture.setActive(true));
-  await page.waitForFunction(() => window.apiLoadingFixture.history.length === 5);
+  // 1) 分类清单与吃瓜预览并发发出，2) 清单回来后并发探测每个分类
+  await page.waitForFunction(() => window.apiLoadingFixture.history.length === 2);
+  await complete("api_categories", "", "item");
+  await page.waitForFunction(() => window.apiLoadingFixture.history.length === 6);
   await complete("api_category", "ai-duanju", "item");
   await visible(page.getByText("已加载ai-duanju", { exact: true }));
-  await visible(page.getByRole("region", { name: "AI魔改", exact: true }).getByText("加载中…", { exact: true }));
+  await visible(page.getByRole("region", { name: "AI魔改", exact: true }).getByText("加载中…", { exact: true }).first());
   await complete("api_category", "ai-huanlian", "empty");
-  await visible(page.getByRole("region", { name: "AI换脸", exact: true }).getByText("暂无内容", { exact: true }));
   await complete("api_posts", "", "item");
   await visible(page.getByText("已加载api_posts", { exact: true }));
   await complete("api_category", "ai-manju", "503");
-  await page.getByRole("button", { name: "重试AI成人漫剧", exact: true }).click();
-  await page.waitForFunction(() => window.apiLoadingFixture.history.length === 6);
+  await page.getByRole("button", { name: "重试漫剧", exact: true }).click();
+  await page.waitForFunction(() => window.apiLoadingFixture.history.length === 7);
   await complete("api_category", "ai-manju", "item");
   await visible(page.getByText("已加载ai-manju", { exact: true }));
   assert.equal((await calls()).filter(r => r.args.cate === "ai-duanju").length, 1, "Retry must only reload the failed channel");
-  await complete("api_category", "ai-mogai", "404");
-  await visible(page.getByRole("button", { name: "重试AI魔改", exact: true }));
+  // 410「内容已下线」→ 该频道整体隐藏，不渲染任何区块
+  await complete("api_category", "ai-mogai", "410");
+  await page.waitForFunction(() => !document.querySelector('[aria-label="AI魔改"]'));
+  assert.equal(await page.getByRole("region", { name: "AI换脸", exact: true }).count(), 0, "Empty channel must be hidden");
+  // 可见频道 = 短剧 + 漫剧（AI换脸为空、AI魔改为 410 已隐藏）+ 吃瓜
+  await visible(page.getByText("3 个频道 · 每周持续上新", { exact: true }));
   await page.evaluate(() => window.apiLoadingFixture.setActive(false));
   await page.evaluate(() => window.apiLoadingFixture.setActive(true));
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
-  assert.equal((await calls()).length, 6, "Revisiting must preserve previews without reloading all channels");
-  report.passed.push("Category: defer hidden loading, show successful rows/posts before slow row, independent error/retry, preserve data on revisit");
+  assert.equal((await calls()).length, 7, "Revisiting must preserve previews without reloading all channels");
+  report.passed.push("Category: API-driven channels, defer probing, hide empty/410 channels, independent error/retry, preserve data on revisit");
   assert.deepEqual(errors, [], "No page errors");
   assert.deepEqual(report.external, [], "No upstream traffic");
   await page.screenshot({ path: join(output, "final.png"), fullPage: true });
