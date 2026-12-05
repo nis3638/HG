@@ -328,8 +328,10 @@ fn segment_response(
                 200,
                 "application/vnd.apple.mpegurl",
                 rewrite_playlist(target, text, origin).into_bytes(),
-                // Rewriting nested URIs does not require disabling the upstream cache policy.
-                "public, max-age=3600",
+                // 分片清单是「可变内容」：同一 URL 重新出集后内容会变。
+                // 之前给 3600s 会被 WebKit/WebView 拿一小时前的旧清单，表现为
+                // 「更新了但还是老剧集 / 老片源」。分片本身仍保留长缓存。
+                "no-cache",
             ),
             Err(_) => respond(
                 502,

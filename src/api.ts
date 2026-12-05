@@ -78,10 +78,15 @@ export const api = {
   me: () => call<User>("api_me"),
 
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
-  category: (cate: string, page = 1, size = 20) =>
-    call<Paged<VideoCard>>("api_category", { cate, page, size }),
+  /** 「最新」聚合（上游 /api/home/latest）：首页首屏用它才能看到新入库的片子 */
+  homeLatest: (page = 1, size = 20) => call<Paged<VideoCard>>("api_home_latest", { page, size }),
+  /** 分类列表。`sort` 默认 latest —— 不带会拿到上游固定顺序的老片。 */
+  category: (cate: string, page = 1, size = 20, sort: "latest" | "hot" | "score" = "latest") =>
+    call<Paged<VideoCard>>("api_category", { cate, page, size, sort }),
+  /** 「最近更新」池（上游 /api/videos/sort/new），按更新时间倒序 */
+  videosNew: (page = 1, size = 20) => call<Paged<VideoCard>>("api_videos_new", { page, size }),
   categories: () => call<{ items: VideoCategory[] }>("api_categories"),
-  rank: (kind: "hot" | "recommend" | "potential") =>
+  rank: (kind: "new" | "hot" | "recommend" | "potential") =>
     call<{ type: string; items: RankItem[] }>("api_rank", { kind }),
   search: (q: string, page = 1, size = 20) =>
     call<{ items: VideoCard[]; pagination: Paged<VideoCard>["pagination"]; keyword: string }>(

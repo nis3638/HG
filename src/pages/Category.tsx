@@ -4,11 +4,14 @@ import type { Post, VideoCard, VideoCategory } from "../types";
 import { useStore } from "../store";
 import { Masonry, RowCard } from "../components/cards";
 import { Empty, Img } from "../components/ui";
-import { IBack, IChevR, IGrid, ITrophy } from "../icons";
+import { IBack, IChevR, IGrid, IRefresh, ITrophy } from "../icons";
 
 /** 错误文案是否表示「频道已下架/内容已下线」 */
 const isGoneError = (msg: string) =>
   msg.includes("410") || msg.includes("404") || msg.includes("内容已下线");
+
+/** 频道清单/预览的缓存有效期：超过后切回分类页会重新探测一次 */
+const STALE_MS = 30 * 60 * 1000;
 
 /* ================= 分类总览 ================= */
 export default function Category({ wide, active }: { wide: boolean; active: boolean }) {
@@ -25,6 +28,8 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
   const [errors, setErrors] = useState<Record<string, string>>({});
   const mounted = useRef(false);
   const started = useRef(false);
+  /** 上次拉频道清单的时间：切回分类页超过 30 分钟就重探，避免整场会话看到旧内容 */
+  const loadedAt = useRef(0);
   const pending = useRef(new Set<string>());
 
   useEffect(() => {
@@ -43,7 +48,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     setLoading(m => ({ ...m, [route]: true }));
     setErrors(m => ({ ...m, [route]: "" }));
     try {
-      const result = await api.category(route, 1, 8);
+      const result = await api.category(route, 1, 8, "latest");
       if (!mounted.current) return;
       const items = result?.items || [];
       // 上游对已下架分类同样返回空列表，两种情况都不该占位展示
@@ -104,8 +109,12 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
 
   useEffect(() => {
     // 首次打开分类才加载，避免启动时后台频道请求/封面与首页视频竞争网络。
-    if (!active || started.current) return;
+    // 之后再切回分类：超过 STALE_MS 就重探一次，否则一次会话里永远看到同一批频道。
+    if (!active) return;
+    const stale = !started.current || Date.now() - loadedAt.current > STALE_MS;
+    if (!stale) return;
     started.current = true;
+    loadedAt.current = Date.now();
     void loadChannels();
     void loadPosts();
   }, [active, loadChannels, loadPosts]);
@@ -230,25 +239,38 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   const [gone, setGone] = useState(false);
   const busy = useRef(false);
   const sentinel = useRef<HTMLDivElement>(null);
+  /** 递增即整体重取第一页（换排序 / 手动刷新） */
+  const [reloadKey, setReloadKey] = useState(0);
 
-  const loadMore = async () => {
-    if (busy.current || page >= pages) return;
+  /**
+   * 「最新」= 让上游按更新时间排序（sort=latest）。
+   * 实测：不带 sort 时上游返回固定顺序的老片首屏（ids=[12,117,2833,…]），
+   * 只有 sort=latest 才会是 [17704,17703,17702,…]。也不要在本地按 id 排——
+   * id 只能反映入库顺序，抓不到被更新的老片。
+   */
+  const apiSort = sort === "最新" ? "latest" : sort === "最热" ? "hot" : "score";
+
+  const loadMore = async (reset = false) => {
+    if (busy.current) return;
+    if (!reset && page >= pages) return;
     busy.current = true;
     setLoading(true);
     try {
-      const next = page + 1;
-      const res = await api.category(cate, next, 20);
+      const next = reset ? 1 : page + 1;
+      const res = await api.category(cate, next, 20, apiSort);
       setItems((prev) => {
-        const seen = new Set(prev.map((x) => x.id));
-        return [...prev, ...(res?.items || []).filter((x) => !seen.has(x.id))];
+        const base = reset ? [] : prev;
+        const seen = new Set(base.map((x) => x.id));
+        return [...base, ...(res?.items || []).filter((x) => !seen.has(x.id))];
       });
       setPage(next);
       setPages(res?.pagination?.pages || next);
       setErr(null);
+      if (reset) setGone(false);
     } catch (e) {
       const msg = (e as Error).message || "加载失败";
       // 首屏就 410 / 内容已下线 → 展示「该频道已下架」，无重试
-      if (page === 0 && isGoneError(msg)) setGone(true);
+      if ((reset || page === 0) && isGoneError(msg)) setGone(true);
       else setErr(msg);
     } finally {
       busy.current = false;
@@ -256,7 +278,14 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     }
   };
 
-  useEffect(() => { loadMore(); /* eslint-disable-next-line */ }, []);
+  /* 切换排序 / 手动刷新：清空重取第一页 */
+  useEffect(() => {
+    setPage(0);
+    setPages(1);
+    void loadMore(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sort, reloadKey]);
+
   useEffect(() => {
     const el = sentinel.current;
     if (!el) return;
@@ -266,10 +295,9 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pages]);
 
-  const sorted = [...items].sort((a, b) => {
+  const sorted = sort === "最新" ? items : [...items].sort((a, b) => {
     if (sort === "最热") return (b.hot || 0) - (a.hot || 0);
-    if (sort === "高分") return (b.score || 0) - (a.score || 0);
-    return b.id - a.id;
+    return (b.score || 0) - (a.score || 0);
   });
 
   if (gone) {
@@ -303,19 +331,23 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
             <div className="text-[10.5px] text-mut">共 {items.length} 部 · 已加载 {page}/{Math.max(pages, 1)} 页</div>
           </div>
         </div>
-        <div className="px-4 pb-3 flex gap-2">
+        <div className="px-4 pb-3 flex items-center gap-2">
           {(["最新", "最热", "高分"] as const).map((s) => (
             <button key={s} onClick={() => setSort(s)}
               className={`px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${sort === s ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
               style={sort === s ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{s}</button>
           ))}
+          <button onClick={() => setReloadKey((n) => n + 1)} disabled={loading}
+            aria-label="刷新频道" className="ml-auto w-8 h-8 rounded-(--r-ctl) bg-s3 text-mut flex items-center justify-center pressable disabled:opacity-50">
+            <IRefresh size={15} />
+          </button>
         </div>
       </div>
       <div className="flex-1 scroll-y px-4 pt-3 pb-8">
         {sorted.length ? (
           <Masonry videos={sorted} wide={wide} onOpen={(v) => push({ kind: "feed", videoIds: sorted.map((x) => x.id), index: sorted.findIndex((x) => x.id === v.id), title: name })} />
         ) : err ? (
-          <Empty icon={<IGrid size={26} />} title="加载失败" sub={err} action="重试" onAction={loadMore} />
+          <Empty icon={<IGrid size={26} />} title="加载失败" sub={err} action="重试" onAction={() => void loadMore(true)} />
         ) : (
           <div className="flex justify-center py-10"><div className="w-8 h-8 spinner" /></div>
         )}

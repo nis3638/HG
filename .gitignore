@@ -31,3 +31,6 @@ docs/API.md
 
 # Agent instructions (local)
 AGENTS.md
+
+# 本地部署回滚备份（含 .app 二进制，勿提交）
+.backup/

@@ -415,17 +415,48 @@ pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Val
         .await
 }
 
+/// 「最新」聚合：上游 `/api/home/latest` 是按入库时间排序的新片池，
+/// 与 `/api/videos` 的默认排序不是一回事——首页要看到新内容必须走它。
+/// 接口不存在 / 失败时由前端回落 `api_feed`，这里不做兜底。
+#[tauri::command]
+pub async fn api_home_latest(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
+    state
+        .get(&format!("/api/home/latest?page={page}&size={size}"))
+        .await
+}
+
+/// 分类列表。
+///
+/// `sort=latest` 是**必须**带的：上游分类接口不带 sort 时按热度/固定顺序返回，
+/// 首屏永远是同一批低 ID 老片（实测 ids=[12,117,2833,...]），运营上新的片子
+/// 只出现在 `sort=latest`（ids=[17704,17703,...]）里。这就是「分类里视频不更新」的根因。
 #[tauri::command]
 pub async fn api_category(
     state: State<'_, Api>,
     cate: String,
     page: u32,
     size: u32,
+    sort: Option<String>,
 ) -> Result<Value, String> {
+    // 只允许上游真实支持的排序值，避免把任意串拼进 URL。
+    let sort = match sort.as_deref() {
+        Some("hot") => "hot",
+        Some("score") => "score",
+        _ => "latest",
+    };
     state
         .get(&format!(
-            "/api/videos/category/{cate}?page={page}&size={size}"
+            "/api/videos/category/{cate}?page={page}&size={size}&sort={sort}"
         ))
+        .await
+}
+
+/// 「最近更新」独立池：上游 `/api/videos/sort/new` 按更新时间排序，
+/// 与 `/api/ranks/*`（`hot`/`recommend` 都指向长期热门的老片）互补。
+#[tauri::command]
+pub async fn api_videos_new(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
+    state
+        .get(&format!("/api/videos/sort/new?page={page}&size={size}"))
         .await
 }
 
@@ -435,8 +466,45 @@ pub async fn api_categories(state: State<'_, Api>) -> Result<Value, String> {
     state.get("/api/site/categories/video").await
 }
 
+/// 榜单。
+///
+/// `new`（最近更新）不在上游 `/api/ranks/*` 里，而是 `/api/videos/sort/new`；
+/// 这里把它包装成与榜单同构的响应（`{type, items:[{rank,video_id,...}]}`），
+/// 前端 RankPage 不需要区分数据来源。
 #[tauri::command]
 pub async fn api_rank(state: State<'_, Api>, kind: String) -> Result<Value, String> {
+    if kind == "new" {
+        let data = state.get("/api/videos/sort/new?page=1&size=30").await?;
+        let items = data
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mapped: Vec<Value> = items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let hot = v.get("hot").and_then(Value::as_i64).unwrap_or(0);
+                let play_at = v.get("play_at").and_then(Value::as_str).unwrap_or("");
+                json!({
+                    "rank": i + 1,
+                    "video_id": v.get("id").and_then(Value::as_i64).unwrap_or(0),
+                    "title": v.get("title").and_then(Value::as_str).unwrap_or(""),
+                    "cover": v.get("cover").and_then(Value::as_str).unwrap_or(""),
+                    "tags": v.get("tags").cloned().unwrap_or_else(|| json!([])),
+                    "score": v.get("score").and_then(Value::as_f64).unwrap_or(0.0),
+                    "cate_name": v.get("cate_name").and_then(Value::as_str).unwrap_or(""),
+                    "episode_count": v.get("episode_count").and_then(Value::as_i64).unwrap_or(0),
+                    "is_finished": v.get("is_finished").and_then(Value::as_bool).unwrap_or(false),
+                    "metric_label": "更新于",
+                    "metric_value": hot,
+                    "metrics": {"collect": 0, "comment": 0, "like": 0, "play": hot},
+                    "play_at": play_at,
+                })
+            })
+            .collect();
+        return Ok(json!({ "type": "new", "items": mapped }));
+    }
     let kind = match kind.as_str() {
         "recommend" | "potential" => kind,
         _ => "hot".to_string(),

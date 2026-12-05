@@ -12,7 +12,7 @@ import { setBackHandler } from "../back";
 import { useDownloads } from "../downloads";
 import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IDownload, IExpand, IFileText, IHeart, IHeartF,
-  ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
+  ILink, IList, ILockF, IPauseF, IPlayF, IRefresh, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
 
 type Props = {
@@ -25,12 +25,15 @@ type Props = {
   bottomInset: number;
   onBack?: () => void;
   onNearEnd?: () => void;
+  /** 首页「换一批」：重新拉首屏，把新片顶到最前面 */
+  onRefresh?: () => void;
+  refreshDisabled?: boolean;
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, onRefresh, refreshDisabled, startEp, startTime }: Props) {
   const store = useStore();
   const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
   const isDesktop = !isMobile;
@@ -337,7 +340,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* 拉详情（当前 + 邻接预取） */
+  /* 拉详情（当前 + 邻接预取）：切回前台时清掉当前条缓存，让集数/简介跟着更新 */
+  useEffect(() => {
+    if (active && curId) setDetails((m) => { if (!m[curId]) return m; const next = { ...m }; delete next[curId]; return next; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
   useEffect(() => {
     let alive = true;
     const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
@@ -347,7 +355,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, videoIds]);
+  }, [index, videoIds, active]);
 
   /* 吃瓜帖子：直接拿帖子详情（含 video_url） */
   useEffect(() => {
@@ -1078,6 +1086,20 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       还原画面 ({zoom.scale.toFixed(1)}x)
                     </button>
                   )}
+                </div>
+              )}
+
+              {/* 首页：换一批（重新拉最新首屏，把新片顶上来） */}
+              {!fs && !clean && mode === "home" && onRefresh && (
+                <div className="absolute right-3 z-20" style={{ top: "calc(var(--sat, 0px) + 8px)" }}>
+                  <button
+                    type="button"
+                    onClick={() => { if (!refreshDisabled) onRefresh(); }}
+                    disabled={refreshDisabled}
+                    aria-label="换一批"
+                    className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1 disabled:opacity-50">
+                    <IRefresh size={18} />
+                  </button>
                 </div>
               )}
 

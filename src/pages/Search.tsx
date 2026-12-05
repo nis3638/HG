@@ -143,6 +143,9 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
 
 /* ================= 排行榜 ================= */
 const RANK_TABS = [
+  // 「最近更新」放第一位并作为默认：热播/推荐两榜在上游长期指向同一批老片，
+  // 用户感知就是「榜单永远不变」。想看新内容必须先有这条时间口径。
+  { k: "new", label: "最近更新", desc: "按更新时间倒序" },
   { k: "hot", label: "热播榜", desc: "按热力指数排序" },
   { k: "recommend", label: "推荐榜", desc: "按推荐值排序" },
   { k: "potential", label: "潜力榜", desc: "按潜力值排序" },
@@ -150,13 +153,15 @@ const RANK_TABS = [
 
 export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { push, toast } = useStore();
-  const [tab, setTab] = useState<"hot" | "recommend" | "potential">("hot");
+  const [tab, setTab] = useState<"new" | "hot" | "recommend" | "potential">("new");
   const [items, setItems] = useState<RankItem[]>([]);
   const [loading, setLoading] = useState(true);
 
+  /* 切页签时清空旧榜，避免慢请求回来覆盖新榜（新→热播快速切换会看到错榜） */
   useEffect(() => {
     let alive = true;
     setLoading(true);
+    setItems([]);
     api.rank(tab)
       .then((res) => { if (alive) setItems(res?.items || []); })
       .catch((e) => { if (alive) { setItems([]); toast((e as Error).message || "榜单加载失败", "info"); } })
@@ -179,7 +184,7 @@ export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }
                 <span className="w-9 h-9 rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center"><ITrophy size={20} /></span>
                 <span className="text-[24px] font-bold tracking-wide text-on">HG 热榜</span>
               </div>
-              <div className="text-[11px] text-mut mt-1">{meta.desc} · 每 10 分钟更新</div>
+              <div className="text-[11px] text-mut mt-1">{meta.desc} · {tab === "new" ? "实时" : "每 10 分钟更新"}</div>
             </div>
           </div>
           <div className="flex bg-s3 rounded-(--r-ctl) p-1 mt-3">
@@ -197,7 +202,7 @@ export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         ) : items.length ? (
           items.map((it) => (
             <RankRow key={`${it.video_id}-${it.rank}`} item={it} metricMax={max}
-              onOpen={() => push({ kind: "feed", videoIds: items.map((x) => x.video_id), index: items.findIndex((x) => x.video_id === it.video_id), title: "HG 热榜" })} />
+              onOpen={() => push({ kind: "feed", videoIds: items.map((x) => x.video_id), index: items.findIndex((x) => x.video_id === it.video_id), title: `HG · ${meta.label}` })} />
           ))
         ) : (
           <Empty icon={<ITrophy size={26} />} title="榜单暂时为空" sub="稍后再来看看，或者去首页刷刷推荐" />
